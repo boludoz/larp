@@ -66,6 +66,9 @@ static RAW_DX: AtomicI32 = AtomicI32::new(0);
 static RAW_DY: AtomicI32 = AtomicI32::new(0);
 static WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
 static MOUSE_BUTTONS: AtomicU32 = AtomicU32::new(0);
+static MOUSE_CLICKED: AtomicBool = AtomicBool::new(false);
+static MOUSE_DIST: AtomicU32 = AtomicU32::new(0);
+static LAST_CURSOR: Mutex<Option<(usize, i32, i32)>> = Mutex::new(None);
 static CAPTURED: AtomicBool = AtomicBool::new(false);
 static RAW_INPUT_HWND: Mutex<usize> = Mutex::new(0);
 static CAPTURE_HWND: AtomicUsize = AtomicUsize::new(0);
@@ -2455,6 +2458,37 @@ fn clip_cursor_to_client_center(hwnd: windows_sys::Win32::Foundation::HWND) {
     }
 }
 
+fn note_mouse_delta(dx: i32, dy: i32) {
+    MOUSE_DIST.fetch_add(dx.unsigned_abs().saturating_add(dy.unsigned_abs()), Ordering::Relaxed);
+}
+pub(super) fn take_activity() -> (bool, u32) {
+    (MOUSE_CLICKED.swap(false, Ordering::AcqRel), MOUSE_DIST.swap(0, Ordering::Relaxed))
+}
+pub(super) fn reset_activity() {
+    MOUSE_CLICKED.store(false, Ordering::Release);
+    MOUSE_DIST.store(0, Ordering::Relaxed);
+    *LAST_CURSOR.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+#[cfg(windows)]
+fn observe_window_mouse_activity(target: usize, message: u32, wparam: usize, lparam: isize) {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    match message {
+        wm::WM_LBUTTONDOWN | wm::WM_RBUTTONDOWN | wm::WM_MBUTTONDOWN | wm::WM_XBUTTONDOWN => MOUSE_CLICKED.store(true, Ordering::Release),
+        wm::WM_MOUSEWHEEL if ((wparam >> 16) as u16) as i16 != 0 => MOUSE_CLICKED.store(true, Ordering::Release),
+        wm::WM_MOUSEMOVE if !CAPTURED.load(Ordering::Relaxed) => {
+            let (x, y) = ((lparam as i16) as i32, ((lparam >> 16) as i16) as i32);
+            let mut last = LAST_CURSOR.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((h, px, py)) = *last
+                && h == target
+            {
+                note_mouse_delta(x.saturating_sub(px), y.saturating_sub(py));
+            }
+            *last = Some((target, x, y));
+        }
+        _ => {}
+    }
+}
+
 /// Acquires, transfers, or releases relative mouse capture for `hwnd`.
 ///
 /// Returns `true` when `capture` is `true` and `hwnd` holds active mouse capture
@@ -2525,6 +2559,7 @@ pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) ->
             }
             MOUSE_BUTTONS.store(0, Ordering::Relaxed);
             RIGHT_STICK_MOUSE_ACTIVE.store(false, Ordering::Relaxed);
+            *LAST_CURSOR.lock().unwrap_or_else(|e| e.into_inner()) = None;
             discard_motion();
             tracing::debug!("mouse: released");
         } else if hidden_here != 0 {
@@ -2632,6 +2667,9 @@ pub fn handle_window_message(
         crate::mapmouse::is_map_active()
     };
     let menu_open = crate::settings::is_open();
+    if !menu_open {
+        observe_window_mouse_activity(target, message, wparam, lparam);
+    }
     if menu_open {
         if owns_capture(target) {
             set_capture(hwnd, false);
@@ -2684,6 +2722,7 @@ pub fn handle_window_message(
                 MAP_RELEASED.store(false, Ordering::Relaxed);
                 MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                 crate::mapmouse::on_focus_lost();
+                reset_activity();
                 set_capture(hwnd, false);
             }
             false
@@ -2694,6 +2733,7 @@ pub fn handle_window_message(
                     MAP_RELEASED.store(false, Ordering::Relaxed);
                     MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                     crate::mapmouse::on_focus_lost();
+                    reset_activity();
                     set_capture(hwnd, false);
                 }
             } else {
@@ -2717,6 +2757,7 @@ pub fn handle_window_message(
                 MAP_RELEASED.store(false, Ordering::Relaxed);
                 MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                 crate::mapmouse::on_focus_lost();
+                reset_activity();
                 set_capture(hwnd, false);
             }
             false
@@ -2879,6 +2920,7 @@ pub fn handle_window_message(
                 RAW_DX.fetch_add(dx, Ordering::Relaxed);
                 RAW_DY.fetch_add(dy, Ordering::Relaxed);
                 if dx != 0 || dy != 0 {
+                    note_mouse_delta(dx, dy);
                     crate::vehicle::note_mouse_motion();
                 }
                 // The direct camera's share (LARP_MOUSE_CAMERA=direct; nothing otherwise).

@@ -19,8 +19,11 @@ const PLACE_OBJECT_2: u16 = 26;
 const REMOVE_OBJECT_2: u16 = 28;
 const DEFINE_SHAPE_3: u16 = 32;
 const DEFINE_SPRITE: u16 = 39;
+const EXPORT_ASSETS: u16 = 56;
 const PLACE_OBJECT_3: u16 = 70;
 const SYMBOL_CLASS: u16 = 76;
+const DO_ABC: u16 = 82;
+const SHAPE_TAGS: [u16; 4] = [2, 22, 32, 83];
 
 /// A tag header's length field when the real length follows as a `u32`.
 const LONG_TAG: u16 = 0x3F;
@@ -403,6 +406,172 @@ impl<'a> Movie<'a> {
         out.get_mut(4..8)?.copy_from_slice(&len);
         Some(out)
     }
+
+    /// The body of the first top-level tag with `code`, if any.
+    #[must_use]
+    pub fn tag_body(&self, code: u16) -> Option<&'a [u8]> {
+        self.bodies(code).next()
+    }
+
+    /// Copies `self`, adding one multi-frame `DefineSprite` per still icon
+    /// matching `icon_prefix<N>` (`N < 64`), with one frame per movie in
+    /// `variants` (only copying shapes that differ from `self`), exported
+    /// under `live_prefix<N>` alongside the `DoABC` tag from `build_abc`.
+    /// Returns `(movie_bytes, exported_mask, exported_count, skipped_numbers)`.
+    #[must_use]
+    pub fn with_multiframe_sprites<'b>(
+        &self,
+        variants: &[Option<&Movie<'b>>],
+        icon_prefix: &[u8],
+        live_prefix: &[u8],
+        build_abc: impl FnOnce(&[&[u8]]) -> Option<Vec<u8>>,
+    ) -> Option<(Vec<u8>, u64, usize, Vec<u32>)> {
+        let base_shapes = shape_map(self);
+        let var_shapes: Vec<_> =
+            variants.iter().map(|v| v.map(shape_map).unwrap_or_default()).collect();
+        let (mut sprites, mut max_id) = (HashMap::new(), 0u16);
+        for t in &self.tags {
+            if let Some(b) = self.bytes.get(t.body.clone())
+                && (SHAPE_TAGS.contains(&t.code)
+                    || matches!(t.code, DEFINE_BUTTON | DEFINE_BUTTON_2 | DEFINE_SPRITE))
+                && let Some(id) = u16_at(b, 0)
+            {
+                max_id = max_id.max(id);
+                if t.code == DEFINE_SPRITE {
+                    sprites.insert(id, b);
+                }
+            }
+        }
+        let (mut seen, mut icons) = (0u64, Vec::new());
+        for (id, name) in self.classes()? {
+            max_id = max_id.max(id);
+            if let Some(n) = name
+                .strip_prefix(icon_prefix)
+                .and_then(|d| std::str::from_utf8(d).ok()?.parse::<u32>().ok())
+                && n < u64::BITS
+                && seen & (1 << n) == 0
+            {
+                seen |= 1 << n;
+                icons.push((n, id));
+            }
+        }
+        let mut next_id = (!icons.is_empty()).then_some(max_id)?.checked_add(1)?;
+        let mut alloc = || {
+            let id = next_id;
+            next_id = next_id.checked_add(1)?;
+            Some(id)
+        };
+        let (mut added, mut exported, mut skipped) = (Vec::new(), Vec::new(), Vec::new());
+        let mut caches: Vec<HashMap<u16, u16>> = vec![HashMap::new(); variants.len()];
+        let frame_count = u16::try_from(variants.len()).ok()?;
+        for &(number, sprite_id) in &icons {
+            let Some(places) = sprites.get(&sprite_id).and_then(|b| first_frame_places(b)) else {
+                skipped.push(number);
+                continue;
+            };
+            let new_id = alloc()?;
+            let mut sp = [new_id.to_le_bytes(), frame_count.to_le_bytes()].concat();
+            for (i, (shapes, cache)) in var_shapes.iter().zip(&mut caches).enumerate() {
+                if i > 0 {
+                    for &(_, depth, ..) in &places {
+                        push_tag(&mut sp, REMOVE_OBJECT_2, &depth.to_le_bytes())?;
+                    }
+                }
+                for &(code, _, off, pbody) in &places {
+                    let sid = u16_at(pbody, off)?;
+                    let mapped = if let Some(&id) = cache.get(&sid) {
+                        id
+                    } else if let Some(&(scode, sbody)) = shapes.get(&sid)
+                        && base_shapes.get(&sid).is_none_or(|o| o.1 != sbody)
+                    {
+                        let id = alloc()?;
+                        push_tag(&mut added, scode, &[&id.to_le_bytes()[..], &sbody[2..]].concat())?;
+                        cache.insert(sid, id);
+                        id
+                    } else {
+                        sid
+                    };
+                    let mut pb = pbody.to_vec();
+                    if code == PLACE_OBJECT_2 {
+                        pb[0] &= !PLACE_MOVES;
+                    }
+                    pb[off..off + 2].copy_from_slice(&mapped.to_le_bytes());
+                    push_tag(&mut sp, code, &pb)?;
+                }
+                push_tag(&mut sp, SHOW_FRAME, &[])?;
+            }
+            push_tag(&mut sp, END, &[])?;
+            push_tag(&mut added, DEFINE_SPRITE, &sp)?;
+            exported.push((number, new_id, [live_prefix, number.to_string().as_bytes()].concat()));
+        }
+        let mut table = (!exported.is_empty())
+            .then(|| u16::try_from(exported.len()).ok())??
+            .to_le_bytes()
+            .to_vec();
+        for (_, id, name) in &exported {
+            table.extend(id.to_le_bytes());
+            table.extend(name);
+            table.push(0);
+        }
+        let names: Vec<&[u8]> = exported.iter().map(|e| e.2.as_slice()).collect();
+        let abc = build_abc(&names)?;
+        for (c, b) in [(EXPORT_ASSETS, &table[..]), (DO_ABC, &abc[..]), (SYMBOL_CLASS, &table[..])] {
+            push_tag(&mut added, c, b)?;
+        }
+        let at = self.tags.iter().find(|t| t.code <= SHOW_FRAME)?.start;
+        let mut out = [&self.bytes[..at], &added, &self.bytes[at..]].concat();
+        let len = u32::try_from(out.len()).ok()?.to_le_bytes();
+        out[4..8].copy_from_slice(&len);
+        let mask = exported.iter().fold(0u64, |m, e| m | (1u64 << e.0));
+        Some((out, mask, exported.len(), skipped))
+    }
+}
+
+fn shape_map<'a>(m: &Movie<'a>) -> HashMap<u16, (u16, &'a [u8])> {
+    m.tags
+        .iter()
+        .filter(|t| SHAPE_TAGS.contains(&t.code))
+        .filter_map(|t| {
+            let b = m.bytes.get(t.body.clone())?;
+            Some((u16_at(b, 0)?, (t.code, b)))
+        })
+        .collect()
+}
+
+/// First-frame placements `(code, depth, char_id_offset, body)` of a still sprite.
+fn first_frame_places(body: &[u8]) -> Option<Vec<(u16, u16, usize, &[u8])>> {
+    let (mut places, mut frames) = (Vec::new(), 0u32);
+    for t in tags(body, 4..body.len())? {
+        let b = body.get(t.body)?;
+        let (depth, off) = match t.code {
+            PLACE_OBJECT if b.len() >= 4 => (u16_at(b, 2)?, 0),
+            PLACE_OBJECT_2 if b.len() >= 5 && b[0] & PLACE_NAMES_CHARACTER != 0 => {
+                (u16_at(b, 1)?, 3)
+            }
+            SHOW_FRAME => {
+                frames += 1;
+                continue;
+            }
+            PLACE_OBJECT_3 | DEFINE_BUTTON | DEFINE_BUTTON_2 => return None,
+            _ => continue,
+        };
+        if frames > 0 {
+            return None;
+        }
+        places.push((t.code, depth, off, b));
+    }
+    (!places.is_empty()).then_some(places)
+}
+
+fn push_tag(out: &mut Vec<u8>, code: u16, body: &[u8]) -> Option<()> {
+    let long = body.len() >= usize::from(LONG_TAG);
+    let short = if long { LONG_TAG } else { u16::try_from(body.len()).ok()? };
+    out.extend(((code << 6) | short).to_le_bytes());
+    if long {
+        out.extend(u32::try_from(body.len()).ok()?.to_le_bytes());
+    }
+    out.extend(body);
+    Some(())
 }
 
 /// A defined shape seen from outside: its bounds in twips, and the colour

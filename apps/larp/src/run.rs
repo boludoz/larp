@@ -149,27 +149,34 @@ pub fn run(
     //   LARP_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
     //   LARP_PROMPTS=xbox: keep stock Xbox prompts
     {
-        let style = match prompts_asked(std::env::var_os("LARP_PROMPTS").as_deref()) {
-            PromptsAsked::Auto => auto_prompt_style(),
+        use larp_game::prompts::{Style, hook::Mode};
+        use larp_hle::modules::gameinput::mouse::ControlsMode;
+        let mode = match prompts_asked(std::env::var_os("LARP_PROMPTS").as_deref()) {
+            PromptsAsked::Auto
+                if larp_hle::modules::gameinput::mouse::controls_mode() == ControlsMode::Auto =>
+            {
+                Some(Mode::Dynamic(auto_prompt_style().unwrap_or(Style::Xbox)))
+            }
+            PromptsAsked::Auto => auto_prompt_style().map(Mode::Fixed),
             PromptsAsked::Xbox => None,
-            PromptsAsked::Forced(style) => Some(style),
+            PromptsAsked::Forced(style) => Some(Mode::Fixed(style)),
         };
-        if let Some(style) = style {
-            let label = match style {
-                larp_game::prompts::Style::PlayStation => "PlayStation symbols",
-                larp_game::prompts::Style::KeyCaps => "Keyboard key caps",
+        if let Some(mode) = mode {
+            let label = match mode {
+                Mode::Dynamic(_) => "auto (live)",
+                Mode::Fixed(Style::PlayStation) => "PlayStation symbols",
+                Mode::Fixed(Style::KeyCaps) => "Keyboard key caps",
+                Mode::Fixed(Style::Xbox) => "Xbox",
             };
-            
-            if style == larp_game::prompts::Style::KeyCaps
+            if matches!(mode, Mode::Dynamic(_) | Mode::Fixed(Style::KeyCaps))
                 && larp_hle::modules::gameinput::mouse::mnk_enabled()
             {
                 larp_game::prompts::use_bound_keys(
                     larp_hle::modules::gameinput::mouse::bound_keys(),
                 );
             }
-            
             if let Some(b) = build {
-                match unsafe { larp_game::prompts::hook::install(&image, b.key_prompts, style) } {
+                match unsafe { larp_game::prompts::hook::install(&image, b.key_prompts, mode) } {
                     Ok(()) => println!("prompts        {label}: hook placed"),
                     Err(refused) => println!("prompts        {label}: {refused}"),
                 }
@@ -777,7 +784,7 @@ fn auto_prompt_style() -> Option<larp_game::prompts::Style> {
         style = match style {
             Some(larp_game::prompts::Style::KeyCaps) => "key caps",
             Some(larp_game::prompts::Style::PlayStation) => "PlayStation",
-            None => "Xbox",
+            Some(larp_game::prompts::Style::Xbox) | None => "Xbox",
         },
         "prompts: LARP_PROMPTS=auto picked the button style"
     );
