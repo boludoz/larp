@@ -1,6 +1,7 @@
-//! Opt-in weather progression, expired-hold cleanup, and stale-lock release
-//! for Xbox Series `1.0.2.1` (`LARP_WEATHER_FIX=1`), ported from
-//! `lowbit/ps5-gta6-weather` (using VI-Patch's story-flag season mapping).
+//! Weather progression, expired-hold cleanup, and stale-lock release for
+//! Xbox Series `1.0.2.1` (on by default; set `LARP_WEATHER_FIX=0` to disable),
+//! ported from `lowbit/ps5-gta6-weather` (using VI-Patch's story-flag season
+//! mapping).
 //!
 //! Uses zero code detours: a lightweight background worker polls the title's
 //! weather, clock, and story-flag globals every 3 seconds, validates every
@@ -118,17 +119,21 @@ impl Drop for Guard {
     }
 }
 
-fn enabled() -> bool {
-    std::env::var("LARP_WEATHER_FIX").ok().is_some_and(|v| {
+fn enabled_value(val: Option<&str>) -> bool {
+    !val.is_some_and(|v| {
         matches!(
             v.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "on" | "yes"
+            "0" | "false" | "off" | "no"
         )
     })
 }
 
-/// Starts the opt-in weather worker when `LARP_WEATHER_FIX=1` and `hash` is
-/// Xbox Series `1.0.2.1`.
+fn enabled() -> bool {
+    enabled_value(std::env::var("LARP_WEATHER_FIX").ok().as_deref())
+}
+
+/// Starts the weather worker for Xbox Series `1.0.2.1` unless disabled via
+/// `LARP_WEATHER_FIX=0`.
 pub(crate) fn start(hash: &str, base: usize, storage: PathBuf) -> Option<Guard> {
     if !enabled()
         || !hash.eq_ignore_ascii_case(BUILD_1_0_2_1_BLAKE3)
@@ -160,7 +165,7 @@ pub(crate) fn start(hash: &str, base: usize, storage: PathBuf) -> Option<Guard> 
             }
         })
         .ok()?;
-    tracing::info!("weather: opt-in weather fix active (LARP_WEATHER_FIX=1)");
+    tracing::info!("weather: weather fix active (LARP_WEATHER_FIX=0 to disable)");
     Some(Guard {
         stop,
         worker: Some(worker),
@@ -307,6 +312,7 @@ struct Session {
     have_last: bool,
     pending: bool,
     idle: bool,
+    logged_ready: bool,
     have_active: bool,
     step: usize,
     last_active: [u32; 2],
@@ -331,6 +337,7 @@ impl Session {
             have_last: false,
             pending: false,
             idle: false,
+            logged_ready: false,
             have_active: false,
             step: usize::MAX,
             last_active: [0; 2],
@@ -558,6 +565,26 @@ unsafe fn poll_once(session: &mut Session, base: usize, storage: &Path) {
         }
         TableCheck::Ok(w) => w,
     };
+    if !session.logged_ready {
+        session.logged_ready = true;
+        tracing::info!(
+            date = %format!(
+                "{}-{:02}-{:02} {:02}:{:02}",
+                clock.year,
+                clock.month + 1,
+                clock.day,
+                clock.hour,
+                clock.minute
+            ),
+            active_set = active[0],
+            active_cycle = active[1],
+            story_step = step,
+            pinned,
+            target,
+            hold_until,
+            "weather: verified 1.0.2.1 tables and clock"
+        );
+    }
     let save_mtime = latest_save_in(storage);
     let decision = session.decide(
         &clock, day_offset, active, want, step, pinned, target, hold_until, save_mtime,
@@ -719,6 +746,17 @@ mod tests {
             }
         }
         assert_eq!(released, Some("on for a whole in-game day"));
+    }
+
+    #[test]
+    fn enabled_defaults_on_and_respects_falsey_opt_out() {
+        assert!(enabled_value(None));
+        assert!(enabled_value(Some("")));
+        assert!(enabled_value(Some("1")));
+        assert!(!enabled_value(Some("0")));
+        assert!(!enabled_value(Some(" off ")));
+        assert!(!enabled_value(Some("FALSE")));
+        assert!(!enabled_value(Some("no")));
     }
 
     #[cfg(windows)]
